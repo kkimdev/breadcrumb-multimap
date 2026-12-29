@@ -1,0 +1,39 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
+[package]
+name = "breadcrumb-multimap"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Compact exact multimap from fixed-width keys to fixed-width values, built on the breadcrumb filter (BCF) layout"
+homepage = "https://github.com/kkimdev/breadcrumb-multimap"
+repository = "https://github.com/kkimdev/breadcrumb-multimap"
+readme = "README.md"
+rust-version = "1.85"
+
+# `thiserror` derives `Display` and `std::error::Error` for the error enums. It
+# does not appear in the public API, so callers do not depend on its types.
+[dependencies]
+thiserror = "2"
+
+# The library itself needs no bit-field crate. The integration tests use
+# `bilge` to define a packed value type, the way a user of this crate would.
+[dev-dependencies]
+bilge = { version = "0.2", default-features = false }
+
+[profile.dev]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
