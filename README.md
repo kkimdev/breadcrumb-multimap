@@ -22,8 +22,10 @@ This crate implements, as an exact multimap, the layout of the breadcrumb
 filter (BCF):
 
 > Andrew Krapivin, Aaditya Rangarajan, Alex Conway, Martín Farach-Colton,
-> Rob Johnson, Prashant Pandey. **Breadcrumb Filters: Fast Fully Featured
-> Filters.** *Proceedings of the ACM on Management of Data* (SIGMOD) 4(1),
+> Rob Johnson, Prashant Pandey. [**Breadcrumb Filters: Fast Fully Featured
+> Filters.**](https://doi.org/10.1145/3786629)
+> [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf)
+> *Proceedings of the ACM on Management of Data* (SIGMOD) 4(1),
 > Article 15, 2026. <https://doi.org/10.1145/3786629>
 
 The paper's BCF is an *enumerable filter*: it stores fingerprints, so a query
@@ -34,19 +36,19 @@ stored in full, and the value beside it is stored with it.
 
 ### Techniques borrowed, and where they stop
 
-| Technique | Source | In this crate |
+| Technique | Paper / source | In this crate |
 |---|---|---|
-| Front-yard / backyard hash table | Iceberg hashing; BCF §3.1 | Yes — single-choice front buckets, a much smaller backyard |
-| Prefix invariant (keep the smallest fingerprints in front) | Prefix filter; BCF §3.1 | Yes, on the 6-bit mini field: a front bucket keeps the smallest minis, overflow has `mini ≥ front max` |
-| CRUMB hashing (uniform back-pointer via `log C` crumb bits + 1 choice bit) | BCF §3.2 | Yes — `C = 8` fronts per back group, tag = `crumb << 1 \| choice` (4 bits) in back slots |
-| Total-collision / front-yard collision property | BCF §3.2 (generalizes the cuckoo filter's XOR trick) | Yes — all items of one front share the same two back buckets |
-| Mini-filter buckets (mini-bucket index + remainder, unary metadata) | BCF §3.4, VQF lineage | Yes — 64 mini-buckets per bucket, unary `0…01` separator metadata in one `u128` |
-| Minimum-of-two-choice backyard placement | BCF §3.1 | Yes — emptier of the two back buckets wins |
-| Quotient filter run layout (occupied / runend / offset bitmaps, rank–select) | Quotient filter / RSQF | The overflow **stash** is an exact RSQF ([`src/rsqf.rs`](src/rsqf.rs)) |
-| Promotion on delete (back/stash → front) | BCF §3.2 (the part the prefix filter lacks) | Yes — smallest-mini overflow entry lifts into a freed front slot |
-| Cuckoo displacement on overflow | Cuckoo filter | Only inside the backyard: `make_back_room` moves one entry to its other back candidate when both choices are full |
-| Waterfall addressing / incremental per-segment resize | Iceberg hashing | `ResizableMultimap` resizes per segment, one front per mutating operation, old+new maps coexist |
-| Fastrange partitioning (non-power-of-two front count) | Lemire's fastrange | `Geometry::split` — the front count is any integer, so `memory_bytes` is filled to within one front bucket (≥ 99%) |
+| Front-yard / backyard hash table | [Iceberg hashing](https://doi.org/10.1145/3625817) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://arxiv.org/pdf/2109.04548); [BCF](https://doi.org/10.1145/3786629) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf) §3.1 | Yes — single-choice front buckets, a much smaller backyard |
+| Prefix invariant (keep the smallest fingerprints in front) | [Prefix filter](https://doi.org/10.14778/3523210.3523211) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://www.vldb.org/pvldb/vol15/p1311-even.pdf); [BCF §3.1](https://doi.org/10.1145/3786629) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf) | Yes, on the 6-bit mini field: a front bucket keeps the smallest minis, overflow has `mini ≥ front max` |
+| CRUMB hashing (uniform back-pointer via `log C` crumb bits + 1 choice bit) | [BCF §3.2](https://doi.org/10.1145/3786629) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf) | Yes — `C = 8` fronts per back group, tag = `crumb << 1 \| choice` (4 bits) in back slots |
+| Total-collision / front-yard collision property | [BCF §3.2](https://doi.org/10.1145/3786629) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf) (generalizes the cuckoo filter's XOR trick) | Yes — all items of one front share the same two back buckets |
+| Mini-filter buckets (mini-bucket index + remainder, unary metadata) | [BCF §3.4](https://doi.org/10.1145/3786629) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf), [VQF](https://doi.org/10.1145/3448016.3452841) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://par.nsf.gov/servlets/purl/10504742) lineage | Yes — 64 mini-buckets per bucket, unary `0…01` separator metadata in one `u128` |
+| Minimum-of-two-choice backyard placement | [BCF §3.1](https://doi.org/10.1145/3786629) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf) | Yes — emptier of the two back buckets wins |
+| Quotient filter run layout (occupied / runend / offset bitmaps, rank–select) | [Quotient filter](https://doi.org/10.14778/2350229.2350275) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](http://www.vldb.org/pvldb/vol5/p1627_michaelabender_vldb2012.pdf) / RSQF | The overflow **stash** is an exact RSQF ([`src/rsqf.rs`](src/rsqf.rs)) |
+| Promotion on delete (back/stash → front) | [BCF §3.2](https://doi.org/10.1145/3786629) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://prashantpandey.github.io/assets/pdf/uploads/sigmod26_bread.pdf) (the part the prefix filter lacks) | Yes — smallest-mini overflow entry lifts into a freed front slot |
+| Cuckoo displacement on overflow | [Cuckoo filter](https://doi.org/10.1145/2674005.2674994) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://conferences.sigcomm.org/co-next/2014/CoNEXT_papers/p75.pdf) | Only inside the backyard: `make_back_room` moves one entry to its other back candidate when both choices are full |
+| Waterfall addressing / incremental per-segment resize | [Iceberg hashing](https://doi.org/10.1145/3625817) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://arxiv.org/pdf/2109.04548) | `ResizableMultimap` resizes per segment, one front per mutating operation, old+new maps coexist |
+| Fastrange partitioning (non-power-of-two front count) | [Lemire, Fast Random Integer Generation in an Interval](https://doi.org/10.1145/3230636) [![PDF](https://img.shields.io/badge/PDF-B31B1B?style=flat-square)](https://arxiv.org/pdf/1805.10941) | `Geometry::split` — the front count is any integer, so `memory_bytes` is filled to within one front bucket (≥ 99%) |
 | Chernoff / large-deviation bound for `Full` | — (own analysis, [`src/full_risk.rs`](src/full_risk.rs)) | `Capacity::entries_within(p)` |
 
 Not implemented, deliberately: filter merging, counting filters, and the
@@ -443,9 +445,7 @@ Run `cargo doc --open` for the full API documentation.
   the XOR trick generalized here to the total-collision property; bounded
   displacement when both back choices are full.
 
-Techniques with no paper above: fastrange partitioning of the key (Daniel
-Lemire's nearly-divisionless range mapping, applied so any front count fits
-the memory budget), the Chernoff/saddlepoint capacity bound in
+Techniques with no paper above: the Chernoff/saddlepoint capacity bound in
 [`src/full_risk.rs`](src/full_risk.rs), SWAR head comparisons, and
 `insert_with`'s reserve-then-write slot reservation.
 
