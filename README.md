@@ -16,6 +16,44 @@ The crate builds its own memory once, in one allocation, and never grows the
 fixed-size map. Creating it writes no memory: an all-zero bucket header reads
 as empty, so the operating system commits pages as entries arrive.
 
+## Paper
+
+This crate implements, as an exact multimap, the layout of the breadcrumb
+filter (BCF):
+
+> Andrew Krapivin, Aaditya Rangarajan, Alex Conway, Martín Farach-Colton,
+> Rob Johnson, Prashant Pandey. **Breadcrumb Filters: Fast Fully Featured
+> Filters.** *Proceedings of the ACM on Management of Data* (SIGMOD) 4(1),
+> Article 15, 2026. <https://doi.org/10.1145/3786629>
+
+The paper's BCF is an *enumerable filter*: it stores fingerprints, so a query
+can have false positives. This crate keeps the same bucket layout but stores
+every key bit exactly, which removes false positives entirely — what a filter
+would call a fingerprint is here the low remainder bits of a key that is
+stored in full, and the value beside it is stored with it.
+
+### Techniques borrowed, and where they stop
+
+| Technique | Source | In this crate |
+|---|---|---|
+| Front-yard / backyard hash table | Iceberg hashing; BCF §3.1 | Yes — single-choice front buckets, a much smaller backyard |
+| Prefix invariant (keep the smallest fingerprints in front) | Prefix filter; BCF §3.1 | Yes, on the 6-bit mini field: a front bucket keeps the smallest minis, overflow has `mini ≥ front max` |
+| CRUMB hashing (uniform back-pointer via `log C` crumb bits + 1 choice bit) | BCF §3.2 | Yes — `C = 8` fronts per back group, tag = `crumb << 1 \| choice` (4 bits) in back slots |
+| Total-collision / front-yard collision property | BCF §3.2 (generalizes the cuckoo filter's XOR trick) | Yes — all items of one front share the same two back buckets |
+| Mini-filter buckets (mini-bucket index + remainder, unary metadata) | BCF §3.4, VQF lineage | Yes — 64 mini-buckets per bucket, unary `0…01` separator metadata in one `u128` |
+| Minimum-of-two-choice backyard placement | BCF §3.1 | Yes — emptier of the two back buckets wins |
+| Quotient filter run layout (occupied / runend / offset bitmaps, rank–select) | Quotient filter / RSQF | The overflow **stash** is an exact RSQF ([`src/rsqf.rs`](src/rsqf.rs)) |
+| Promotion on delete (back/stash → front) | BCF §3.2 (the part the prefix filter lacks) | Yes — smallest-mini overflow entry lifts into a freed front slot |
+| Cuckoo displacement on overflow | Cuckoo filter | Only inside the backyard: `make_back_room` moves one entry to its other back candidate when both choices are full |
+| Waterfall addressing / incremental per-segment resize | Iceberg hashing | `ResizableMultimap` resizes per segment, one front per mutating operation, old+new maps coexist |
+| Fastrange partitioning (non-power-of-two front count) | Lemire's fastrange | `Geometry::split` — the front count is any integer, so `memory_bytes` is filled to within one front bucket (≥ 99%) |
+| Chernoff / large-deviation bound for `Full` | — (own analysis, [`src/full_risk.rs`](src/full_risk.rs)) | `Capacity::entries_within(p)` |
+
+Not implemented, deliberately: filter merging, counting filters, and the
+paper's AVX-512 mini-filter encoding. Buckets here fit in one 64-byte cache
+line by construction (metadata + remainder head), searched with AVX2/NEON
+byte planes or SWAR words, with a scalar path giving identical results.
+
 ## Why
 
 A cache server needs an index that answers "where is this key's record?" from
@@ -148,6 +186,132 @@ When you store fingerprints of longer keys, an absent key can match a stored
 fingerprint with probability about `len() / 2^key_bits`. Verify the full key on
 disk before using a returned value.
 
+## How it works
+
+### Overview
+
+A key of `key_bits` bits is split (by fastrange partitioning, so the front
+count need not be a power of two) into three fields, all of which are stored:
+
+```
+key ──► [ front bucket index | 6-bit mini field | remainder ]
+```
+
+- **Front bucket** — single-choice hashing. Almost every operation touches
+  only this one bucket, which fits in a single 64-byte cache line.
+- **Mini field (6 bits, 64 mini-buckets)** — slots inside a bucket are grouped
+  by mini value. The group's *prefix invariant* is on this field: a front
+  bucket always holds the entries with the smallest minis that hash to it.
+- **Remainder** — the remaining key bits. Only the low `min(R, 8)` bits sit in
+  the bucket header (the "byte plane" SIMD compares); any suffix bits go in
+  front of the value in the slot record and are checked only for candidates.
+
+When a front bucket is full, its lowest-priority entry (largest mini) spills
+to the **backyard**: one of two back buckets chosen by minimum-of-two-choice
+hashing. All entries of one front bucket share the same two back buckets
+(front-yard collision property), and each back slot carries a 4-bit tag —
+1 choice bit + a 3-bit *crumb* (`front mod 8`) — from which the owning front
+bucket is recoverable. Back buckets are shared by groups of `C = 8` fronts.
+
+If both back buckets are full, the entry goes to a shared overflow **stash**:
+an exact RSQF (rank-select quotient filter) keyed by `(quotient, remainder)`,
+where the quotient is derived from the front bucket and the high mini bits.
+Only when the stash is full too does `insert` return `Error::Full` — with
+uniform keys that is at about 98–99% of `capacity().entries`. The map is
+unchanged on failure: room is checked before anything moves.
+
+On delete, the prefix invariant is restored by **promotion**: the overflowed
+entry with the smallest mini (back or stash) lifts into the freed front slot.
+Because overflow entries are findable (same two back buckets; stash quotients
+in mini order), promotion searches at most those locations, never the whole
+map.
+
+### Bucket layout
+
+Each bucket is a mini-filter of at most 64 slots:
+
+- **Metadata** — unary over the 64 minis: one `0` per slot, each mini's run
+  ending in a `1` separator. Separator *m* sits at `(slots in minis ≤ m) + m`,
+  so insert/remove is one bit shift in a register, no unpacking. Metadata is
+  `64 + slot count` bits and fits one `u128` (hence the 64-slot cap).
+- **Head plane** — concatenated low remainder bits (`head_bits = min(R, 8)`
+  per slot). At 8 bits this is a byte array that AVX2 (32 B) or NEON (16 B)
+  compares in one instruction; narrower heads are compared several fields at
+  a time with SWAR. A lookup compares heads first, then the suffix and tag
+  only for matching candidates.
+- **Value area** — per slot, `[suffix | value]` packed at `record_bits`
+  stride, immediately after the header inside the same bucket block.
+
+Slot count is whatever fits the 64-byte header: 49 when the head is 8 bits,
+up to 64 when the remainder is narrower. A bucket therefore costs exactly one
+cache line to probe.
+
+### Insert, step by step
+
+1. Split the key into `(front f, mini m, remainder r)`, check widths.
+2. If front `f` has a free slot, insert there (grouped by mini).
+3. Else pick the emptier of `f`'s two back buckets (`back_room`). If both are
+   full, try `make_back_room`: move one entry occupying them to *its* other
+   back candidate (cuckoo-style displacement, bounded to that entry's two
+   candidates — no kicking chains).
+4. If the new entry's mini is ≥ the front's largest mini, it goes straight to
+   back/stash. Otherwise the front's last (largest-mini) slot is evicted to
+   back/stash and the new entry takes its front slot — keeping the prefix
+   invariant. Stash insertion happens first; on stash-full nothing changed.
+5. Reserve-then-write (`insert_with`) takes the slot first, then runs the
+   caller's write; on error/panic the slot is rolled back through the same
+   promotion path as a delete.
+
+### Lookup and delete
+
+`get_all` scans front `f` for matching `(mini, remainder)`, then — only
+speculatively, when the key's mini suggests it may have overflowed (mini at
+or above a load-dependent threshold, `speculates` in [`src/raw.rs`](src/raw.rs)) —
+the two back buckets (tag-filtered to front `f`) and the stash quotient run.
+`prefetch` issues those cache-line requests `PREFETCH_DISTANCE` (8) keys
+ahead without reading the map, and `get_many` pipelines it with a one-time
+key conversion per key.
+
+Delete mirrors insert: erase from wherever the slot is; if a full front
+loses a slot, `promote` lifts the smallest-mini overflow entry (back first,
+then stash) back in, restoring `overflow mini ≥ front max`.
+
+### The stash (third tier)
+
+The paper's filter fails when both back buckets of a group are full. Here a
+third tier absorbs that: a global exact RSQF
+([`src/rsqf.rs`](src/rsqf.rs)) — 64-slot blocks, each with `occupieds` and
+`runends` bitmaps plus per-block `offsets`, so rank/select finish inside one
+block. A key's stash key is `(quotient, remainder)` where the quotient packs
+front-bucket bits and high mini bits (configurable: neighboring fronts may
+share a quotient, at ~0.95% of slots, or each front gets up to 64 quotients,
+at ~3.8%). Entries of one quotient form a run scanned in order; promotion
+picks the first run entry belonging to front `f`, which is also the
+smallest-mini one because quotients are mini-ordered. The stash is shared,
+so skewed keys can drain it early — watch `stash_len()`.
+
+### Resizing without stopping
+
+`ResizableMultimap` splits keys by their high `segment_bits` bits into
+`2^segment_bits` segments, each an independent map. A segment grows at 97%
+and shrinks below 92% (of the next-smaller size), building a new map while
+the old one serves lookups; each mutating operation migrates one front
+(≈50 entries), so no operation copies the whole map and latency stays
+bounded. New inserts always go to the new map, migrated fronts are read only
+there, and the phase of each segment's size ladder is offset so segments do
+not all rebuild at once.
+
+### Capacity bound
+
+`Capacity::entries_within(p)` answers "how many entries can I hold while
+keeping P(`Full`) ≤ p?" from the configuration alone. Overflow entries
+`O = Σ_f max(0, X_f − a)` over fronts `f` (multinomial counts `X_f`, front
+capacity `a`) must exceed back slots + stash slots for `Full`; the bound is
+a Chernoff bound on the multinomial tail, computed by a saddlepoint
+(θ = 3.0 max, 40 bisection steps), and is conservative by construction. It
+assumes uniform keys and no stranded back slots, and excludes non-uniform
+crowding — for that, also watch `stash_len()`.
+
 ## Capacity bounds
 
 A key whose front bucket and two back buckets are full goes to a stash shared
@@ -257,6 +421,33 @@ cargo test
 ```
 
 Run `cargo doc --open` for the full API documentation.
+
+## References
+
+- Krapivin et al., **Breadcrumb Filters: Fast Fully Featured Filters**,
+  Proc. ACM Manag. Data (SIGMOD) 4(1), Article 15, 2026.
+  <https://doi.org/10.1145/3786629> — the layout this crate implements
+  (front-yard/backyard, prefix invariant, CRUMB hashing, promotion on delete).
+- Bender et al., **Iceberg Hashing: Optimizing Many Hash-Table Criteria at
+  Once**, J. ACM, 2023. <https://doi.org/10.1145/3625817> — front-yard/backyard
+  paradigm; waterfall addressing behind `ResizableMultimap`.
+- Even, Even, Morrison, **Prefix Filter: Practically and Theoretically Better
+  Than Bloom**, PVLDB 15(7):1311–1323, 2022.
+  <https://doi.org/10.14778/3523210.3523211> — the prefix invariant: front
+  holds the smallest fingerprints, sparing most queries the backyard.
+- Pandey et al., **Vector Quotient Filters: Overcoming the Time/Space
+  Trade-Off in Filter Design**, SIGMOD 2021.
+  <https://doi.org/10.1145/3448016.3452841> — mini-filter lineage; this crate's
+  stash is a rank-select quotient filter in that tradition.
+- Fan et al., **Cuckoo Filter: Practically Better Than Bloom**, CoNEXT 2014 —
+  the XOR trick generalized here to the total-collision property; bounded
+  displacement when both back choices are full.
+
+Techniques with no paper above: fastrange partitioning of the key (Daniel
+Lemire's nearly-divisionless range mapping, applied so any front count fits
+the memory budget), the Chernoff/saddlepoint capacity bound in
+[`src/full_risk.rs`](src/full_risk.rs), SWAR head comparisons, and
+`insert_with`'s reserve-then-write slot reservation.
 
 ## License
 
